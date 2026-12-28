@@ -65,6 +65,9 @@
 .PARAMETER OnlyReassociate
     Only repair file associations (Office + PDF). Skips removal entirely.
 
+.PARAMETER SkipRestorePoint
+    Skip creating a system restore point before removal. Not recommended.
+
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\cpups.ps1
     Inventory + dry-run plan only. Changes nothing.
@@ -84,7 +87,7 @@
     Remove the 360 family except the 360 browser.
 
 .NOTES
-    Version     : 1.2.0 (2026-12-28)
+    Version     : 1.3.0 (2026-12-28)
     Requires    : Windows 10/11. Administrator rights - the script re-launches
                      itself elevated (UAC prompt) when it is not already elevated.
                      Run without parameters for an interactive menu.
@@ -99,6 +102,11 @@
                   Dry-run is check + report only: it lists everything found and what
                   would change, then stops. After every run the script prints a briefing
                   and waits for Enter, so the window stays open until you have read it.
+                  v1.3.0 safety: matching is strict (full path segment or known
+                  vendor name); every run first checks the old loose substrings and
+                  lists anything they would have wrongly caught, excluded from removal.
+                  Services/drivers/products are re-enumerated after the official
+                  uninstallers, and a system restore point is created before removal.
 #>
 
 [CmdletBinding()]
@@ -109,7 +117,8 @@ param(
     [string]$Scope = 'All',
     [string[]]$Keep = @(),
     [switch]$SkipReassociate,
-    [switch]$OnlyReassociate
+    [switch]$OnlyReassociate,
+    [switch]$SkipRestorePoint
 )
 
 Set-StrictMode -Version Latest
@@ -276,6 +285,79 @@ $Script:OfficeExts = [ordered]@{
     '.pptx' = 'PowerPoint.Show.12'
     '.pptm' = 'PowerPoint.ShowMacroEnabled.12'
 }
+# ---------------------------------------------------------------------------
+# Strict matching (v1.3.0). The old loose substrings ('WPS' anywhere in a path,
+# driver names starting with '360') could match unrelated software. Matching is
+# now by full path segment (a folder literally named Kingsoft / WPS Office /
+# 360 / ...) or by known vendor service/driver name. Anything that only matches
+# the old loose substring is listed in the report and NEVER removed.
+# ---------------------------------------------------------------------------
+$Script:WpsSegments = @('Kingsoft', 'WPS Office', 'WPS')
+$Script:Q360Segments = @('360', '360Safe', '360TotalSecurity', 'QHSafe', 'QHActive', '360se', '360Chrome', '360DriverMaster', '360Zip', '360Desktop', 'ZhuDongFangYu')
+$Script:WpsServiceNames = @('WPS', 'Kingsoft', 'wpscloudsvr', 'wpscenter', 'wpspdf', 'wpsupdate')
+$Script:Q360ServiceNames = @('360Safe', '360sd', '360rp', '360tray', 'QHSafeTray', 'QHSafeMain', 'ZhuDongFangYu', '360se', '360chrome', '360DriverMaster', '360Zip', '360SoftMgr', '360DeskAna', '360boxmain', '360ActiveDefense', 'QHActiveDefense')
+$Script:Known360Drivers = @(
+    '360AntiHacker', '360AvFlt', '360Box', '360FsFlt', '360netmon',
+    '360Camera', '360Hvm', '360SelfProtection', 'BAPIDRV', 'DsArk',
+    'Hookport', 'QMUdisk', 'ZhuDongFangYu', 'TsDefenseBt', 'TsFltMgr', 'qutmdrv'
+)
+
+function Get-VendorSegment {
+    # Returns 'WPS' / '360' when a path contains a vendor folder as a FULL path
+    # segment, otherwise $null. A mere substring ('newps', 'My360App') is NOT a match.
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
+    $segments = $Path -split '[\\/]' | Where-Object { $_ -ne '' }
+    foreach ($seg in $segments) {
+        if ($Script:WpsSegments -contains $seg) { return 'WPS' }
+        if ($Script:Q360Segments -contains $seg) { return '360' }
+    }
+    return $null
+}
+
+function Test-DriverCompany {
+    # True when a driver file's CompanyName is Qihoo / 360 / Kingsoft.
+    # Best effort: unreadable or missing files return $false.
+    param([string]$Path)
+    try {
+        $file = $Path -replace '^\\SystemRoot\\', ($env:SystemRoot + '\') -replace '^\\\?\?\\', ''
+        if ($file -and (Test-Path $file)) {
+            $company = ([System.Diagnostics.FileVersionInfo]::GetVersionInfo($file)).CompanyName
+            return ($company -match 'Qihoo|360|Kingsoft')
+        }
+    } catch {}
+    return $false
+}
+
+function Get-LooseMatchExclusions {
+    # The substring check Brian asked for: every service/driver the OLD loose
+    # patterns would have caught ('WPS' anywhere in the path, driver name
+    # starting with '360') but the strict rules do NOT match. Listed in the
+    # report and never removed.
+    $excluded = @()
+    foreach ($svc in (Get-CimInstance Win32_Service -ErrorAction SilentlyContinue)) {
+        $binPath = ($svc.PathName -replace '"', '')
+        $looseFamily = $null
+        if ($binPath -match 'Kingsoft|WPS') { $looseFamily = 'WPS' }
+        elseif ($binPath -match '360') { $looseFamily = '360' }
+        if ($looseFamily -and (Test-InScope $looseFamily) -and
+            -not (Get-VendorSegment -Path $binPath) -and
+            ($Script:WpsServiceNames -notcontains $svc.Name) -and
+            ($Script:Q360ServiceNames -notcontains $svc.Name)) {
+            $excluded += [pscustomobject]@{ Kind = 'service'; Name = $svc.Name; DisplayName = $svc.DisplayName; Path = $binPath; Reason = 'loose substring only' }
+        }
+    }
+    foreach ($drv in (Get-CimInstance Win32_SystemDriver -ErrorAction SilentlyContinue)) {
+        if (-not (Test-InScope '360')) { break }
+        $loose = ($drv.Name -match '^360') -or ($drv.PathName -match '360')
+        if ($loose -and ($Script:Known360Drivers -notcontains $drv.Name) -and
+            -not (Get-VendorSegment -Path $drv.PathName) -and -not (Test-DriverCompany -Path $drv.PathName)) {
+            $excluded += [pscustomobject]@{ Kind = 'driver'; Name = $drv.Name; DisplayName = $drv.DisplayName; Path = $drv.PathName; Reason = 'loose substring only' }
+        }
+    }
+    return $excluded
+}
+
 
 function Test-Kept {
     param([string]$Name)
@@ -354,39 +436,44 @@ function Get-TargetProcesses {
     foreach ($proc in $procs) {
         $path = $null
         try { $path = $proc.Path } catch {}
-        $underVendor = ($path -match 'Kingsoft|WPS|\\360\\') -or ($null -eq $path -and ($Script:DistinctProcessNames -contains $proc.ProcessName))
+        $segFamily = Get-VendorSegment -Path $path
+        $underVendor = ($segFamily -and (Test-InScope $segFamily)) -or ($null -eq $path -and ($Script:DistinctProcessNames -contains $proc.ProcessName))
         if ($underVendor) { $targets += $proc }
     }
     return $targets
 }
 
 function Get-TargetServices {
-    # Services whose binary lives under a WPS/360 install folder, or whose name
-    # matches the vendor patterns. Discovery by path avoids hard-coded names.
+    # Strict matching only (v1.3.0): binary under a vendor folder segment, or a
+    # known vendor service name. The old loose 'WPS' substring is gone.
     $services = @()
     foreach ($svc in (Get-CimInstance Win32_Service -ErrorAction SilentlyContinue)) {
         $binPath = ($svc.PathName -replace '"', '')
-        $hit = $false
-        if (Test-InScope 'WPS' -and ($binPath -match 'Kingsoft|WPS')) { $hit = $true }
-        if (Test-InScope '360' -and ($binPath -match '\\360\\|QHSafe|QHActive')) { $hit = $true }
-        if ($hit -and -not (Test-Kept $svc.Name)) {
-            $services += [pscustomobject]@{ Name = $svc.Name; DisplayName = $svc.DisplayName; Path = $binPath; State = $svc.State }
+        $family = Get-VendorSegment -Path $binPath
+        $rule = $null
+        if ($family -and (Test-InScope $family)) { $rule = "vendor path segment ($family)" }
+        elseif ((Test-InScope 'WPS') -and ($Script:WpsServiceNames -contains $svc.Name)) { $rule = 'known WPS service name'; $family = 'WPS' }
+        elseif ((Test-InScope '360') -and ($Script:Q360ServiceNames -contains $svc.Name)) { $rule = 'known 360 service name'; $family = '360' }
+        if ($rule -and -not (Test-Kept $svc.Name)) {
+            $services += [pscustomobject]@{ Name = $svc.Name; DisplayName = $svc.DisplayName; Path = $binPath; State = $svc.State; MatchedBy = $rule; Family = $family }
         }
     }
     return $services
 }
 
 function Get-TargetDrivers {
-    # Kernel drivers registered by 360 (publisher/path match). Drivers are also
-    # services in the SCM, so sc.exe delete + reboot clears them.
+    # Strict matching only (v1.3.0): known 360 driver name, binary under a vendor
+    # folder segment, or driver file whose CompanyName is Qihoo / 360 / Kingsoft.
+    # Drivers are also services in the SCM, so sc.exe delete + reboot clears them.
     $drivers = @()
     if (-not (Test-InScope '360')) { return $drivers }
     foreach ($drv in (Get-CimInstance Win32_SystemDriver -ErrorAction SilentlyContinue)) {
-        $path = $drv.PathName
-        if ($path -match '\\360\\|QHSafe|QHActive|360\.cn' -or $drv.Name -match '^360') {
-            if (-not (Test-Kept $drv.Name)) {
-                $drivers += [pscustomobject]@{ Name = $drv.Name; DisplayName = $drv.DisplayName; Path = $path; State = $drv.State }
-            }
+        $rule = $null
+        if ($Script:Known360Drivers -contains $drv.Name) { $rule = 'known 360 driver name' }
+        elseif (Get-VendorSegment -Path $drv.PathName) { $rule = 'vendor path segment' }
+        elseif (Test-DriverCompany -Path $drv.PathName) { $rule = 'driver file CompanyName' }
+        if ($rule -and -not (Test-Kept $drv.Name)) {
+            $drivers += [pscustomobject]@{ Name = $drv.Name; DisplayName = $drv.DisplayName; Path = $drv.PathName; State = $drv.State; MatchedBy = $rule }
         }
     }
     return $drivers
@@ -397,10 +484,14 @@ function Get-TargetTasks {
     try {
         foreach ($t in (Get-ScheduledTask -ErrorAction Stop)) {
             $name = $t.TaskName
-            $hit = $false
-            if (Test-InScope 'WPS' -and ($name -match 'WPS|Kingsoft')) { $hit = $true }
-            if (Test-InScope '360' -and ($name -match '360')) { $hit = $true }
-            if ($hit -and -not (Test-Kept $name)) { $tasks += $t }
+            $actionText = ($t.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" }) -join ' '
+            $rule = $null
+            if ((Test-InScope 'WPS') -and (($name -match '^WPS|Kingsoft') -or (Get-VendorSegment -Path $t.TaskPath) -or (Get-VendorSegment -Path $actionText))) { $rule = 'WPS name/path/action' }
+            elseif ((Test-InScope '360') -and (($name -match '^360') -or (Get-VendorSegment -Path $t.TaskPath) -or (Get-VendorSegment -Path $actionText))) { $rule = '360 name/path/action' }
+            if ($rule -and -not (Test-Kept $name)) {
+                $t | Add-Member -NotePropertyName 'MatchedBy' -NotePropertyValue $rule -Force
+                $tasks += $t
+            }
         }
     } catch {
         Write-Log "Could not enumerate scheduled tasks: $($_.Exception.Message)" 'WARN'
@@ -445,11 +536,18 @@ function Get-TargetStartupEntries {
         foreach ($prop in $props.PSObject.Properties) {
             if ($prop.Name -in @('PSPath', 'PSParentPath', 'PSChildName', 'PSDrive', 'PSProvider')) { continue }
             $value = [string]$prop.Value
-            if ($value -match 'Kingsoft|WPS|\\360\\|QHSafe') {
-                $family = if ($value -match 'Kingsoft|WPS') { 'WPS' } else { '360' }
-                if ((Test-InScope $family) -and -not (Test-Kept $prop.Name)) {
-                    $entries += [pscustomobject]@{ Key = $rk; Name = $prop.Name; Value = $value }
-                }
+            $family = Get-VendorSegment -Path $value
+            if (-not $family) {
+                # Bare exe name (no path): match by known vendor process name.
+                $exePath = $null
+                if ($value -match '^\s*"([^"]+)"') { $exePath = $Matches[1] }
+                elseif ($value -match '^\s*(\S+)') { $exePath = $Matches[1] }
+                $exeName = if ($exePath) { [System.IO.Path]::GetFileNameWithoutExtension($exePath) } else { $null }
+                if ($exeName -and (Test-InScope 'WPS') -and ($Script:WpsProcessNames -contains $exeName)) { $family = 'WPS' }
+                elseif ($exeName -and (Test-InScope '360') -and ($Script:Q360ProcessNames -contains $exeName)) { $family = '360' }
+            }
+            if ($family -and (Test-InScope $family) -and -not (Test-Kept $prop.Name)) {
+                $entries += [pscustomobject]@{ Key = $rk; Name = $prop.Name; Value = $value }
             }
         }
     }
@@ -525,18 +623,9 @@ function Stop-TargetProcesses {
     }
 }
 
-function Stop-TargetServices {
-    $svcs = Get-TargetServices
-    if ($svcs.Count -eq 0) { Write-Log 'No WPS/360 services found.'; return @() }
-    foreach ($s in $svcs) {
-        Write-Log ("Service found: {0} ({1}) [{2}]" -f $s.Name, $s.DisplayName, $s.State)
-        if (-not $Script:DryRun) {
-            try { Stop-Service -Name $s.Name -Force -ErrorAction SilentlyContinue } catch {}
-            try { Set-Service -Name $s.Name -StartupType Disabled -ErrorAction SilentlyContinue } catch {}
-        }
-    }
-    return $svcs
-}
+# Stop-TargetServices was removed in v1.3.0: services are no longer stopped or
+# disabled before the official uninstallers (that could leave a half-removed
+# system). They are stopped and removed in Phase 3, after re-enumeration.
 
 # ---------------------------------------------------------------------------
 # Phase 2 - run the official uninstallers
@@ -648,23 +737,52 @@ function Invoke-OfficialUninstaller {
 # ---------------------------------------------------------------------------
 function Remove-TargetServicesAndDrivers {
     param($Services, $Drivers)
+    # Dependents map: which services depend on each service (queried once).
+    $allServices = Get-CimInstance Win32_Service -ErrorAction SilentlyContinue
+    $removalNames = @($Services | ForEach-Object { $_.Name }) + @($Drivers | ForEach-Object { $_.Name })
     foreach ($s in $Services) {
-        Write-Log ("Removing service: {0}" -f $s.Name)
+        Write-Log ("Removing service: {0} [{1}]" -f $s.Name, $s.MatchedBy)
         if ($Script:DryRun) { continue }
+        # Existence: the official uninstaller may already have removed it.
+        if (-not (Get-Service -Name $s.Name -ErrorAction SilentlyContinue)) {
+            Write-Log ("Service already gone (removed by official uninstaller): {0}" -f $s.Name)
+            continue
+        }
+        # Dependents: never delete a service another live service depends on.
+        $dependents = @($allServices | Where-Object { $_.DependOnService -contains $s.Name -and $_.Name -ne $s.Name -and ($removalNames -notcontains $_.Name) })
+        if ($dependents.Count -gt 0) {
+            $names = ($dependents | ForEach-Object { $_.Name }) -join ', '
+            Write-Log ("SKIPPED service {0}: still required by {1} - needs manual review" -f $s.Name, $names) 'WARN'
+            $Script:Summary.ManualSteps.Add("Service $($s.Name) skipped - still required by $names") | Out-Null
+            continue
+        }
         try {
             Stop-Service -Name $s.Name -Force -ErrorAction SilentlyContinue
             $out = sc.exe delete $s.Name 2>&1
-            if ($LASTEXITCODE -eq 0) { $Script:Summary.ServicesRemoved++ }
-            else { Write-Log ("sc.exe delete {0} failed: {1}" -f $s.Name, $out) 'WARN' }
+            switch ($LASTEXITCODE) {
+                0 { $Script:Summary.ServicesRemoved++ }
+                1060 { Write-Log ("Service already gone: {0}" -f $s.Name) }
+                1072 { Write-Log ("Service {0} marked for deletion on reboot" -f $s.Name); $Script:Summary.ServicesRemoved++ }
+                default { Write-Log ("sc.exe delete {0} failed (exit {1}): {2}" -f $s.Name, $LASTEXITCODE, $out) 'WARN' }
+            }
         } catch { Write-Log ("Could not remove service {0}: {1}" -f $s.Name, $_.Exception.Message) 'WARN' }
     }
     foreach ($d in $Drivers) {
-        Write-Log ("Removing driver service: {0} [{1}]" -f $d.Name, $d.Path)
+        Write-Log ("Removing driver service: {0} [{1}] [{2}]" -f $d.Name, $d.Path, $d.MatchedBy)
         if ($Script:DryRun) { continue }
+        if (-not (Get-Service -Name $d.Name -ErrorAction SilentlyContinue)) {
+            Write-Log ("Driver already gone (removed by official uninstaller): {0}" -f $d.Name)
+            continue
+        }
         try {
+            sc.exe stop $d.Name 2>&1 | Out-Null
             $out = sc.exe delete $d.Name 2>&1
-            if ($LASTEXITCODE -eq 0) { $Script:Summary.DriversRemoved++ }
-            else { Write-Log ("sc.exe delete {0} failed: {1}" -f $d.Name, $out) 'WARN' }
+            switch ($LASTEXITCODE) {
+                0 { $Script:Summary.DriversRemoved++ }
+                1060 { Write-Log ("Driver already gone: {0}" -f $d.Name) }
+                1072 { Write-Log ("Driver {0} marked for deletion on reboot" -f $d.Name); $Script:Summary.DriversRemoved++ }
+                default { Write-Log ("sc.exe delete {0} failed (exit {1}): {2}" -f $d.Name, $LASTEXITCODE, $out) 'WARN' }
+            }
         } catch { Write-Log ("Could not remove driver {0}: {1}" -f $d.Name, $_.Exception.Message) 'WARN' }
     }
 }
@@ -675,7 +793,7 @@ function Remove-TargetTasks {
         Write-Log ("Removing scheduled task: {0}" -f $t.TaskName)
         if ($Script:DryRun) { continue }
         try {
-            Unregister-ScheduledTask -TaskName $t.TaskName -Confirm:$false -ErrorAction Stop
+            Unregister-ScheduledTask -TaskPath $t.TaskPath -TaskName $t.TaskName -Confirm:$false -ErrorAction Stop
             $Script:Summary.TasksRemoved++
         } catch { Write-Log ("Could not remove task {0}: {1}" -f $t.TaskName, $_.Exception.Message) 'WARN' }
     }
@@ -941,7 +1059,7 @@ function Get-AssociationStatus {
 }
 
 function Show-InspectionReport {
-    param($Products, $Processes, $Services, $Drivers, $Tasks, $StartupEntries, $Folders, $AssocStatus)
+    param($Products, $Processes, $Services, $Drivers, $Tasks, $StartupEntries, $Folders, $AssocStatus, $Excluded)
     Write-Log '==================== INSPECTION REPORT ===================='
     if (@($Products).Count -eq 0) { Write-Log 'Products: none found.' }
     else {
@@ -958,17 +1076,17 @@ function Show-InspectionReport {
     if (@($Services).Count -eq 0) { Write-Log 'Services: none found.' }
     else {
         Write-Log ("Services ({0}):" -f @($Services).Count)
-        foreach ($s in $Services) { Write-Log ("  - {0} ({1}) [{2}]" -f $s.Name, $s.DisplayName, $s.State) }
+        foreach ($s in $Services) { Write-Log ("  - {0} ({1}) [{2}] matched by: {3}" -f $s.Name, $s.DisplayName, $s.State, $s.MatchedBy) }
     }
     if (@($Drivers).Count -eq 0) { Write-Log 'Kernel drivers: none found.' }
     else {
         Write-Log ("Kernel drivers ({0}):" -f @($Drivers).Count)
-        foreach ($d in $Drivers) { Write-Log ("  - {0} [{1}]" -f $d.Name, $d.Path) }
+        foreach ($d in $Drivers) { Write-Log ("  - {0} [{1}] matched by: {2}" -f $d.Name, $d.Path, $d.MatchedBy) }
     }
     if (@($Tasks).Count -eq 0) { Write-Log 'Scheduled tasks: none found.' }
     else {
         Write-Log ("Scheduled tasks ({0}):" -f @($Tasks).Count)
-        foreach ($t in $Tasks) { Write-Log ("  - {0}" -f $t.TaskName) }
+        foreach ($t in $Tasks) { Write-Log ("  - {0} matched by: {1}" -f $t.TaskName, $t.MatchedBy) }
     }
     if (@($StartupEntries).Count -eq 0) { Write-Log 'Startup entries: none found.' }
     else {
@@ -979,6 +1097,12 @@ function Show-InspectionReport {
     else {
         Write-Log ("Install/data folders ({0}):" -f @($Folders).Count)
         foreach ($f in $Folders) { Write-Log ("  - {0}" -f $f) }
+    }
+    if (@($Excluded).Count -gt 0) {
+        Write-Log ("Substring check: {0} item(s) matched the OLD loose substring but NOT the strict rules - excluded, never removed:" -f @($Excluded).Count) 'WARN'
+        foreach ($x in $Excluded) { Write-Log ("  [excluded] {0}: {1} ({2}) path={3}" -f $x.Kind, $x.Name, $x.DisplayName, $x.Path) 'WARN' }
+    } else {
+        Write-Log 'Substring check: no loose-only matches. Nothing excluded.'
     }
     Write-Log 'File associations (current -> target):'
     foreach ($r in $AssocStatus.Rows) {
@@ -1012,6 +1136,23 @@ function Invoke-EndPause {
     } catch {}
     Write-Host ''
     Read-Host 'Done. Press Enter to close this window'
+}
+
+
+function New-RestorePoint {
+    # Safety net (v1.3.0): create a System Restore point before any destructive
+    # work, so a bad removal can be rolled back. Best effort - System Protection
+    # may be off, or a point may already exist within 24h.
+    if ($SkipRestorePoint) { Write-Log 'Restore point skipped (-SkipRestorePoint).'; return $false }
+    try {
+        Checkpoint-Computer -Description 'cpups.ps1 before WPS/360 removal' -RestorePointType 'MODIFY_SETTINGS' -ErrorAction Stop
+        Write-Log 'System restore point created.'
+        return $true
+    } catch {
+        Write-Log ("Could not create a system restore point: {0}" -f $_.Exception.Message) 'WARN'
+        Write-Log 'System Protection may be off. Continue only if you accept that removal cannot be rolled back automatically.' 'WARN'
+        return $false
+    }
 }
 
 # ---------------------------------------------------------------------------
@@ -1084,8 +1225,9 @@ $tasks = Get-TargetTasks
 $startupEntries = Get-TargetStartupEntries
 $folders = Get-TargetFolders
 $assocStatus = Get-AssociationStatus
+$excluded = Get-LooseMatchExclusions
 
-Show-InspectionReport -Products $products -Processes $processes -Services $services -Drivers $drivers -Tasks $tasks -StartupEntries $startupEntries -Folders $folders -AssocStatus $assocStatus
+Show-InspectionReport -Products $products -Processes $processes -Services $services -Drivers $drivers -Tasks $tasks -StartupEntries $startupEntries -Folders $folders -AssocStatus $assocStatus -Excluded $excluded
 
 if ($Script:DryRun) {
     # Dry-run is check + report only. Stop here; nothing is changed.
@@ -1100,6 +1242,8 @@ if (-not $Script:DryRun -and -not $Force -and -not $Script:MenuConfirmed) {
     Write-Host 'cpups.ps1 will REMOVE the products listed above, their services, drivers,'
     Write-Host 'scheduled tasks, startup entries, folders and registry keys, and repair'
     Write-Host 'Office/PDF file associations. Back up documents and WPS templates first.'
+    Write-Host 'A system restore point will be created first (unless -SkipRestorePoint).'
+    Write-Host 'Only the items listed in the inspection report will be removed.'
     Write-Host 'Type YES to continue, anything else aborts.'
     $answer = Read-Host 'Continue? (YES to proceed)'
     if ($answer -ne 'YES') {
@@ -1108,14 +1252,10 @@ if (-not $Script:DryRun -and -not $Force -and -not $Script:MenuConfirmed) {
     }
 }
 
-# --- Phase 1: stop processes & services -------------------------------------
-Write-Log '--- Phase 1: stop processes & services ---'
+# --- Phase 1: stop processes -------------------------------------
+Write-Log '--- Phase 1: stop processes ---'
 Stop-TargetProcesses
-$services = Stop-TargetServices
-$drivers = Get-TargetDrivers
-if ($drivers.Count -gt 0) {
-    foreach ($d in $drivers) { Write-Log ("Driver found: {0} [{1}]" -f $d.Name, $d.Path) }
-}
+$null = New-RestorePoint
 
 # --- Phase 2: official uninstallers -----------------------------------------
 Write-Log '--- Phase 2: official uninstallers ---'
@@ -1130,6 +1270,12 @@ Stop-TargetProcesses
 
 # --- Phase 3: leftover cleanup ----------------------------------------------
 Write-Log '--- Phase 3: leftover cleanup ---'
+# Re-enumerate AFTER the official uninstallers (v1.3.0): the uninstallers
+# already removed most services/drivers/products. Only what still exists is
+# cleaned up; stale Phase 1 snapshots are never reused.
+$services = Get-TargetServices
+$drivers = Get-TargetDrivers
+$products = Get-TargetProducts
 Remove-TargetServicesAndDrivers -Services $services -Drivers $drivers
 Remove-TargetTasks
 Remove-TargetStartupEntries
