@@ -84,7 +84,7 @@
     Remove the 360 family except the 360 browser.
 
 .NOTES
-    Version     : 1.1.0 (2026-12-28)
+    Version     : 1.2.0 (2026-12-28)
     Requires    : Windows 10/11. Administrator rights - the script re-launches
                      itself elevated (UAC prompt) when it is not already elevated.
                      Run without parameters for an interactive menu.
@@ -96,6 +96,9 @@
                   script checks Defender status at the end and reports it.
                   TEST FIRST: run dry-run, then -Execute on a test machine before using
                   this on a customer's PC.
+                  Dry-run is check + report only: it lists everything found and what
+                  would change, then stops. After every run the script prints a briefing
+                  and waits for Enter, so the window stays open until you have read it.
 #>
 
 [CmdletBinding()]
@@ -260,6 +263,19 @@ $Script:FolderNamePatterns = @(
     '^Kingsoft$', '^WPS Office$', '^WPS$', '^360$', '^360Safe$', '^360TotalSecurity$',
     '^360se$', '^360Chrome$', '^360DriverMaster$', '^360Zip$', '^360Desktop$'
 )
+
+# File types re-associated with local Office / Acrobat (see Repair-FileAssociations).
+$Script:OfficeExts = [ordered]@{
+    '.doc'  = 'Word.Document.8'
+    '.docx' = 'Word.Document.12'
+    '.docm' = 'Word.DocumentMacroEnabled.12'
+    '.xls'  = 'Excel.Sheet.8'
+    '.xlsx' = 'Excel.Sheet.12'
+    '.xlsm' = 'Excel.SheetMacroEnabled.12'
+    '.ppt'  = 'PowerPoint.Show.8'
+    '.pptx' = 'PowerPoint.Show.12'
+    '.pptm' = 'PowerPoint.ShowMacroEnabled.12'
+}
 
 function Test-Kept {
     param([string]$Name)
@@ -775,18 +791,7 @@ function Get-UserChoiceProgId {
 function Repair-FileAssociations {
     if ($SkipReassociate) { Write-Log 'Association repair skipped (-SkipReassociate).'; return }
 
-    $officeExts = [ordered]@{
-        '.doc'  = 'Word.Document.8'
-        '.docx' = 'Word.Document.12'
-        '.docm' = 'Word.DocumentMacroEnabled.12'
-        '.xls'  = 'Excel.Sheet.8'
-        '.xlsx' = 'Excel.Sheet.12'
-        '.xlsm' = 'Excel.SheetMacroEnabled.12'
-        '.ppt'  = 'PowerPoint.Show.8'
-        '.pptx' = 'PowerPoint.Show.12'
-        '.pptm' = 'PowerPoint.ShowMacroEnabled.12'
-    }
-
+    # Extension -> ProgId map lives in $Script:OfficeExts (defined near the top).
     $wordExe = Find-OfficeExe -ExeName 'WINWORD.EXE'
     $excelExe = Find-OfficeExe -ExeName 'EXCEL.EXE'
     $pptExe = Find-OfficeExe -ExeName 'POWERPNT.EXE'
@@ -795,7 +800,7 @@ function Repair-FileAssociations {
         Write-Log ("Microsoft Office detected: Word={0} Excel={1} PowerPoint={2}" -f ($null -ne $wordExe), ($null -ne $excelExe), ($null -ne $pptExe))
     } else {
         Write-Log 'Microsoft Office NOT detected on this machine - Office extensions will be left alone.' 'WARN'
-        foreach ($ext in $officeExts.Keys) {
+        foreach ($ext in $Script:OfficeExts.Keys) {
             $Script:Summary.AssocSkipped.Add("$ext (Microsoft Office not installed)") | Out-Null
         }
     }
@@ -809,7 +814,7 @@ function Repair-FileAssociations {
     }
 
     $targets = [ordered]@{}
-    if ($officeInstalled) { foreach ($kv in $officeExts.GetEnumerator()) { $targets[$kv.Key] = $kv.Value } }
+    if ($officeInstalled) { foreach ($kv in $Script:OfficeExts.GetEnumerator()) { $targets[$kv.Key] = $kv.Value } }
     if ($acrobat) { $targets['.pdf'] = $acrobat.ProgId }
 
     foreach ($kv in $targets.GetEnumerator()) {
@@ -899,6 +904,117 @@ function Test-Defender {
 }
 
 # ---------------------------------------------------------------------------
+# Association check (read-only) + inspection report + end pause
+# ---------------------------------------------------------------------------
+function Get-AssociationStatus {
+    # Read-only: for each Office/PDF extension, what Windows would open now
+    # (machine assoc + per-user UserChoice) vs what it should open.
+    $wordExe = Find-OfficeExe -ExeName 'WINWORD.EXE'
+    $excelExe = Find-OfficeExe -ExeName 'EXCEL.EXE'
+    $pptExe = Find-OfficeExe -ExeName 'POWERPNT.EXE'
+    $officeInstalled = ($null -ne $wordExe) -or ($null -ne $excelExe) -or ($null -ne $pptExe)
+    $acrobat = Find-Acrobat
+    $rows = @()
+    foreach ($kv in $Script:OfficeExts.GetEnumerator()) {
+        $ext = $kv.Key; $target = $kv.Value
+        $current = Get-Assoc -Extension $ext
+        $choice = Get-UserChoiceProgId -Extension $ext
+        if (-not $officeInstalled) { $status = 'SKIPPED (Office not installed)' }
+        elseif ($choice -eq $target -and $current -eq $target) { $status = 'OK' }
+        else { $status = 'NEEDS FIX' }
+        $rows += [pscustomobject]@{
+            Extension = $ext; CurrentAssoc = $current; UserChoice = $choice
+            Target = $(if ($officeInstalled) { $target } else { $null }); Status = $status
+        }
+    }
+    $pdfCurrent = Get-Assoc -Extension '.pdf'
+    $pdfChoice = Get-UserChoiceProgId -Extension '.pdf'
+    $pdfTarget = if ($acrobat) { $acrobat.ProgId } else { $null }
+    if (-not $acrobat) { $pdfStatus = 'SKIPPED (Acrobat not installed)' }
+    elseif ($pdfChoice -eq $pdfTarget -and $pdfCurrent -eq $pdfTarget) { $pdfStatus = 'OK' }
+    else { $pdfStatus = 'NEEDS FIX' }
+    $rows += [pscustomobject]@{
+        Extension = '.pdf'; CurrentAssoc = $pdfCurrent; UserChoice = $pdfChoice
+        Target = $pdfTarget; Status = $pdfStatus
+    }
+    return [pscustomobject]@{ OfficeInstalled = $officeInstalled; Acrobat = $acrobat; Rows = $rows }
+}
+
+function Show-InspectionReport {
+    param($Products, $Processes, $Services, $Drivers, $Tasks, $StartupEntries, $Folders, $AssocStatus)
+    Write-Log '==================== INSPECTION REPORT ===================='
+    if (@($Products).Count -eq 0) { Write-Log 'Products: none found.' }
+    else {
+        Write-Log ("Products found ({0}):" -f @($Products).Count)
+        foreach ($p in $Products) {
+            Write-Log ("  [{0}] {1} {2} (Publisher: {3})" -f $p.Family, $p.Entry.DisplayName, $p.Entry.DisplayVersion, $p.Entry.Publisher)
+        }
+    }
+    if (@($Processes).Count -eq 0) { Write-Log 'Running processes: none.' }
+    else {
+        Write-Log ("Running processes ({0}):" -f @($Processes).Count)
+        foreach ($p in $Processes) { Write-Log ("  - {0} (PID {1})" -f $p.ProcessName, $p.Id) }
+    }
+    if (@($Services).Count -eq 0) { Write-Log 'Services: none found.' }
+    else {
+        Write-Log ("Services ({0}):" -f @($Services).Count)
+        foreach ($s in $Services) { Write-Log ("  - {0} ({1}) [{2}]" -f $s.Name, $s.DisplayName, $s.State) }
+    }
+    if (@($Drivers).Count -eq 0) { Write-Log 'Kernel drivers: none found.' }
+    else {
+        Write-Log ("Kernel drivers ({0}):" -f @($Drivers).Count)
+        foreach ($d in $Drivers) { Write-Log ("  - {0} [{1}]" -f $d.Name, $d.Path) }
+    }
+    if (@($Tasks).Count -eq 0) { Write-Log 'Scheduled tasks: none found.' }
+    else {
+        Write-Log ("Scheduled tasks ({0}):" -f @($Tasks).Count)
+        foreach ($t in $Tasks) { Write-Log ("  - {0}" -f $t.TaskName) }
+    }
+    if (@($StartupEntries).Count -eq 0) { Write-Log 'Startup entries: none found.' }
+    else {
+        Write-Log ("Startup entries ({0}):" -f @($StartupEntries).Count)
+        foreach ($en in $StartupEntries) { Write-Log ("  - {0}\{1}" -f $en.Key, $en.Name) }
+    }
+    if (@($Folders).Count -eq 0) { Write-Log 'Install/data folders: none found.' }
+    else {
+        Write-Log ("Install/data folders ({0}):" -f @($Folders).Count)
+        foreach ($f in $Folders) { Write-Log ("  - {0}" -f $f) }
+    }
+    Write-Log 'File associations (current -> target):'
+    foreach ($r in $AssocStatus.Rows) {
+        Write-Log ("  {0}: assoc={1} UserChoice={2} target={3} [{4}]" -f $r.Extension, $r.CurrentAssoc, $r.UserChoice, $r.Target, $r.Status)
+    }
+    if (-not $AssocStatus.OfficeInstalled) { Write-Log 'Microsoft Office not installed - Office extensions will be left alone.' 'WARN' }
+    if (-not $AssocStatus.Acrobat) { Write-Log 'Adobe Acrobat/Reader not installed - .pdf will be left alone.' 'WARN' }
+    Write-Log '==========================================================='
+}
+
+function Show-DryRunPlan {
+    param($Products, $Services, $Drivers, $Tasks, $StartupEntries, $Folders, $AssocStatus)
+    Write-Log '--- DRY-RUN PLAN (nothing will be changed) ---'
+    Write-Log ("Would uninstall {0} product(s), remove {1} service(s), {2} driver(s), {3} scheduled task(s), {4} startup value(s), {5} folder(s)." -f @($Products).Count, @($Services).Count, @($Drivers).Count, @($Tasks).Count, @($StartupEntries).Count, @($Folders).Count)
+    $fix = @($AssocStatus.Rows | Where-Object { $_.Status -eq 'NEEDS FIX' })
+    if ($fix.Count -gt 0) {
+        Write-Log 'Would repair associations:'
+        foreach ($r in $fix) { Write-Log ("  {0} -> {1}" -f $r.Extension, $r.Target) }
+    }
+    Write-Log ("Log file: {0}" -f $Script:LogFile)
+    Write-Log 'To actually remove, re-run with -Execute or pick an option from the menu.'
+}
+
+function Invoke-EndPause {
+    # Keep the window open so the briefing stays readable. An elevated window
+    # launched by auto-elevation would otherwise close the moment the script
+    # finishes. Skipped for non-interactive runs (-Force) or redirected input.
+    if ($Force) { return }
+    try {
+        if ([Console]::IsInputRedirected) { return }
+    } catch {}
+    Write-Host ''
+    Read-Host 'Done. Press Enter to close this window'
+}
+
+# ---------------------------------------------------------------------------
 # Main flow
 # ---------------------------------------------------------------------------
 function Show-Summary {
@@ -955,19 +1071,27 @@ if ($os.Major -lt 10) {
 Write-Log ("cpups.ps1 v{0} - Windows {1} - Scope={2} Mode={3}" -f $Script:Version, $os, $Scope, $Script:Summary.Mode)
 Write-Log ("Log: {0}" -f $Script:LogFile)
 if ($Script:DryRun) {
-    Write-Log 'DRY-RUN: inventory only, nothing will be changed. Add -Execute to actually remove.'
+    Write-Log 'DRY-RUN: check + report only. Nothing will be changed.'
 }
 
 if (-not $OnlyReassociate) {
-# --- Inventory --------------------------------------------------------------
+# --- Inventory (read-only) --------------------------------------------------
 $products = Get-TargetProducts
-if ($products.Count -eq 0) {
-    Write-Log 'No WPS/360 products found in the uninstall registry.'
-} else {
-    Write-Log ("Found {0} installed product(s):" -f $products.Count)
-    foreach ($p in $products) {
-        Write-Log ("  [{0}] {1} {2} (Publisher: {3})" -f $p.Family, $p.Entry.DisplayName, $p.Entry.DisplayVersion, $p.Entry.Publisher)
-    }
+$processes = Get-TargetProcesses
+$services = Get-TargetServices
+$drivers = Get-TargetDrivers
+$tasks = Get-TargetTasks
+$startupEntries = Get-TargetStartupEntries
+$folders = Get-TargetFolders
+$assocStatus = Get-AssociationStatus
+
+Show-InspectionReport -Products $products -Processes $processes -Services $services -Drivers $drivers -Tasks $tasks -StartupEntries $startupEntries -Folders $folders -AssocStatus $assocStatus
+
+if ($Script:DryRun) {
+    # Dry-run is check + report only. Stop here; nothing is changed.
+    Show-DryRunPlan -Products $products -Services $services -Drivers $drivers -Tasks $tasks -StartupEntries $startupEntries -Folders $folders -AssocStatus $assocStatus
+    Invoke-EndPause
+    exit 0
 }
 
 # --- Confirm before doing anything destructive ------------------------------
@@ -1025,9 +1149,6 @@ Test-Defender
 
 # --- Done --------------------------------------------------------------------
 Show-Summary
-if (-not $Script:DryRun) {
-    Write-Log 'REBOOT RECOMMENDED: restart the PC so locked files finish deleting, removed drivers unload, and the new file associations take full effect.'
-    Write-Log 'After reboot, verify: no WPS/360 entries in Settings -> Apps, no 360/WPS tray icons, and a .docx/.pdf double-click opens Word/Acrobat.'
-} else {
-    Write-Log 'Dry-run finished. Re-run with -Execute to perform the removal.'
-}
+Write-Log 'REBOOT RECOMMENDED: restart the PC so locked files finish deleting, removed drivers unload, and the new file associations take full effect.'
+Write-Log 'After reboot, verify: no WPS/360 entries in Settings -> Apps, no 360/WPS tray icons, and a .docx/.pdf double-click opens Word/Acrobat.'
+Invoke-EndPause
