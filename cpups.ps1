@@ -62,9 +62,18 @@
 .PARAMETER SkipReassociate
     Skip the file-association repair phase.
 
+.PARAMETER OnlyReassociate
+    Only repair file associations (Office + PDF). Skips removal entirely.
+
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\cpups.ps1
     Inventory + dry-run plan only. Changes nothing.
+
+.EXAMPLE
+    irm https://raw.githubusercontent.com/kahao84/scripts/main/cpups.ps1 | iex
+    Same as running with no parameters: shows an interactive menu
+    (dry-run / remove all / WPS only / 360 only / repair associations only).
+    Auto-elevates first if the console is not already elevated.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\cpups.ps1 -Execute
@@ -75,8 +84,10 @@
     Remove the 360 family except the 360 browser.
 
 .NOTES
-    Version     : 1.0.0 (2026-12-28)
-    Requires    : Windows 10/11, run as Administrator.
+    Version     : 1.1.0 (2026-12-28)
+    Requires    : Windows 10/11. Administrator rights - the script re-launches
+                     itself elevated (UAC prompt) when it is not already elevated.
+                     Run without parameters for an interactive menu.
     Safety      : Default is dry-run. Microsoft Office, Edge and all non-WPS/non-360
                   software are never touched. A registry backup of every key the script
                   deletes is exported to $env:TEMP\cpups-backup-<timestamp>\ before removal.
@@ -87,7 +98,6 @@
                   this on a customer's PC.
 #>
 
-#Requires -RunAsAdministrator
 [CmdletBinding()]
 param(
     [switch]$Execute,
@@ -95,11 +105,16 @@ param(
     [ValidateSet('All', 'WPS', '360')]
     [string]$Scope = 'All',
     [string[]]$Keep = @(),
-    [switch]$SkipReassociate
+    [switch]$SkipReassociate,
+    [switch]$OnlyReassociate
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Continue'
+
+# True when the user gave any action parameter on the command line. The
+# interactive menu only appears when no action parameter was given.
+$Script:HasActionParams = $Execute -or $OnlyReassociate -or $PSBoundParameters.ContainsKey('Scope') -or $PSBoundParameters.ContainsKey('Keep') -or $PSBoundParameters.ContainsKey('SkipReassociate') -or $PSBoundParameters.ContainsKey('Force')
 
 $Script:Version  = '1.0.0'
 $Script:DryRun   = -not $Execute
@@ -130,6 +145,74 @@ function Write-Log {
     $line = "[{0}] [{1}] {2}" -f (Get-Date -Format 'HH:mm:ss'), $Level, $Message
     Write-Host $line
     try { Add-Content -Path $Script:LogFile -Value $line -Encoding UTF8 -ErrorAction SilentlyContinue } catch {}
+}
+
+# ---------------------------------------------------------------------------
+# Auto-elevation + interactive menu.
+# #Requires -RunAsAdministrator is deliberately NOT used: it aborts before any
+# code can run. Instead the script checks itself and re-launches elevated.
+# ---------------------------------------------------------------------------
+$Script:RawUrl = 'https://raw.githubusercontent.com/kahao84/scripts/main/cpups.ps1'
+$Script:MenuConfirmed = $false
+
+function Test-IsAdmin {
+    return ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Invoke-AutoElevate {
+    if (Test-IsAdmin) { return }
+    Write-Host 'cpups.ps1 needs Administrator rights - re-launching elevated (UAC prompt)...'
+    try {
+        if ($PSCommandPath) {
+            # Launched from a file: relaunch the same file, forwarding parameters.
+            $argString = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
+            if ($Execute) { $argString += ' -Execute' }
+            if ($Force) { $argString += ' -Force' }
+            if ($OnlyReassociate) { $argString += ' -OnlyReassociate' }
+            if ($SkipReassociate) { $argString += ' -SkipReassociate' }
+            if ($PSBoundParameters.ContainsKey('Scope')) { $argString += " -Scope $Scope" }
+            if ($Keep.Count -gt 0) {
+                $escaped = $Keep | ForEach-Object { "'{0}'" -f ($_ -replace "'", "''") }
+                $argString += ' -Keep ' + ($escaped -join ',')
+            }
+            Start-Process -FilePath 'powershell.exe' -ArgumentList $argString -Verb RunAs -ErrorAction Stop
+        } else {
+            # Launched via irm | iex (no file on disk): relaunch elevated and re-download.
+            $command = "irm $Script:RawUrl | iex"
+            Start-Process -FilePath 'powershell.exe' -ArgumentList "-NoProfile -ExecutionPolicy Bypass -Command `"$command`"" -Verb RunAs -ErrorAction Stop
+        }
+    } catch {
+        Write-Host 'Elevation was declined or failed. Right-click PowerShell, choose "Run as administrator", then run the script again.'
+        exit 1
+    }
+    exit 0
+}
+
+function Show-MainMenu {
+    # Interactive menu, shown only when the user gave no action parameters.
+    # Lets irm | iex users pick what to do without passing parameters.
+    if ($Script:HasActionParams) { return }
+    while ($true) {
+        Write-Host ''
+        Write-Host ("================ cpups.ps1 v{0} ================" -f $Script:Version)
+        Write-Host '  1) Check only (dry-run): list what would be removed, change nothing'
+        Write-Host '  2) Remove WPS + 360 (all), then repair Office/PDF associations'
+        Write-Host '  3) Remove WPS only, then repair associations'
+        Write-Host '  4) Remove 360 only, then repair associations'
+        Write-Host '  5) Repair file associations only (Office + PDF)'
+        Write-Host '  6) Exit'
+        Write-Host '================================================'
+        $choice = (Read-Host 'Choose (1-6)').Trim()
+        switch ($choice) {
+            '1' { return }
+            '2' { $script:Execute = $true; $script:Scope = 'All'; $Script:MenuConfirmed = $true; return }
+            '3' { $script:Execute = $true; $script:Scope = 'WPS'; $Script:MenuConfirmed = $true; return }
+            '4' { $script:Execute = $true; $script:Scope = '360'; $Script:MenuConfirmed = $true; return }
+            '5' { $script:Execute = $true; $script:OnlyReassociate = $true; $Script:MenuConfirmed = $true; return }
+            '6' { Write-Host 'Bye.'; exit 0 }
+            default { Write-Host 'Invalid choice, please pick 1-6.' }
+        }
+    }
 }
 
 # ---------------------------------------------------------------------------
@@ -857,6 +940,12 @@ function Show-Summary {
     Write-Log '==============================================='
 }
 
+# --- Elevate + menu ---------------------------------------------------------
+Invoke-AutoElevate
+Show-MainMenu
+$Script:DryRun = -not $Execute
+$Script:Summary.Mode = $(if ($Script:DryRun) { 'DRY-RUN (nothing changed)' } else { 'EXECUTE' })
+
 # --- Pre-flight -------------------------------------------------------------
 $os = [System.Environment]::OSVersion.Version
 if ($os.Major -lt 10) {
@@ -869,6 +958,7 @@ if ($Script:DryRun) {
     Write-Log 'DRY-RUN: inventory only, nothing will be changed. Add -Execute to actually remove.'
 }
 
+if (-not $OnlyReassociate) {
 # --- Inventory --------------------------------------------------------------
 $products = Get-TargetProducts
 if ($products.Count -eq 0) {
@@ -881,7 +971,7 @@ if ($products.Count -eq 0) {
 }
 
 # --- Confirm before doing anything destructive ------------------------------
-if (-not $Script:DryRun -and -not $Force) {
+if (-not $Script:DryRun -and -not $Force -and -not $Script:MenuConfirmed) {
     Write-Host ''
     Write-Host 'cpups.ps1 will REMOVE the products listed above, their services, drivers,'
     Write-Host 'scheduled tasks, startup entries, folders and registry keys, and repair'
@@ -921,6 +1011,9 @@ Remove-TargetTasks
 Remove-TargetStartupEntries
 Remove-TargetFolders
 Remove-UninstallKeys -Products $products
+} else {
+    Write-Log 'OnlyReassociate mode: skipping removal, repairing associations only.'
+}
 
 # --- Phase 4: re-associate Office + PDF --------------------------------------
 Write-Log '--- Phase 4: re-associate Office documents and PDF ---'
