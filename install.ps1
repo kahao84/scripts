@@ -2,6 +2,7 @@ $AppList = @(
     "AnyDesk.AnyDesk",
     "TeamViewer.TeamViewer.Host",
     "DucFabulous.UltraViewer",
+    "Microsoft.EdgeWebView2Runtime",
     "Adobe.Acrobat.Reader.64-bit",
     "7zip.7zip",
     "Google.Chrome",
